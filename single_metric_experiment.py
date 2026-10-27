@@ -1,7 +1,6 @@
-"""Empirically calibrate an equal-weight combination of five centrality p-values.
+"""Run three single-centrality experiments with pooled-node empirical p-values.
 
-Run with ``python pvalue_fusion.py --suite all``. Each target
-uses independent reference (A) and calibration (B) null-graph streams.
+Run with ``python single_metric_experiment.py --suite all``.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ import os
 import random
 import statistics
 import sys
-import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +32,7 @@ from experiment_support.simulation_data import _gnm_edges_for_simulation
 METRIC_ORDER = tuple(METRICS)
 MODELS = ("gnm", "configuration", "chung_lu")
 RATIOS = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0)
-VERSION = "equal_weight_fusion_v3"
+VERSION = "single_metric_v1"
 
 
 @dataclass(frozen=True)
@@ -46,7 +44,6 @@ class Case:
     model: str
     alpha: float
     reference_seed: str
-    calibration_seed: str
     target_sha256: str
     network: Network | None = None
     source: str | None = None
@@ -62,13 +59,8 @@ def upper_tail_p(reference: np.ndarray, values: np.ndarray,
         sorted_reference = np.sort(sorted_reference)
     values = np.asarray(values, dtype=float)
     if not np.isfinite(sorted_reference).all() or not np.isfinite(values).all():
-        raise ValueError("centrality and fusion scores must be finite")
+        raise ValueError("centrality scores must be finite")
     return (len(sorted_reference) - np.searchsorted(sorted_reference, values, side="left") + 1) / (len(sorted_reference) + 1)
-
-
-def fusion_score(p_values: dict[str, np.ndarray]) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    contributions = {metric: -2.0 * np.log(p_values[metric]) for metric in METRIC_ORDER}
-    return sum(contributions.values()), contributions
 
 
 def edge_digest(network: Network) -> str:
@@ -93,7 +85,6 @@ def make_cases(suite: str, limit: int | None = None) -> list[Case]:
                     suite, network.name, setting.name,
                     "positive" if setting.positive else "negative", model, 0.01,
                     f"{seed}:{network.name}:{model}",
-                    f"{seed}:fusion-cal:benchmark:{network.name}:{model}",
                     edge_digest(network), network=network,
                 ))
     elif suite == "strength":
@@ -104,7 +95,6 @@ def make_cases(suite: str, limit: int | None = None) -> list[Case]:
                 cases.append(Case(
                     suite, network.name, f"ratio_{ratio:g}", "positive", model, 0.01,
                     f"{seed}:null:{network.n}:{network.m}:{repetition}:{ratio:g}:{model}",
-                    f"{seed}:fusion-cal:strength:{network.name}:{model}",
                     edge_digest(network), network=network,
                 ))
     elif suite == "real":
@@ -118,7 +108,6 @@ def make_cases(suite: str, limit: int | None = None) -> list[Case]:
                 cases.append(Case(
                     suite, source.stem, "real", "unlabeled", model, 0.01,
                     f"{seed}:{model}:{source.stem}:{source_sha}",
-                    f"{seed}:fusion-cal:real:{model}:{source.stem}:{source_sha}",
                     source_sha, source=str(source),
                 ))
     else:
@@ -152,7 +141,7 @@ def null_edges(case: Case, network: Network, rng: random.Random,
     return NULL_MODELS[case.model](network.n, network.edges, rng)
 
 
-def analyze_case(case: Case, reference_graphs: int, calibration_graphs: int) -> dict:
+def analyze_case(case: Case, reference_graphs: int) -> dict:
     network, labels = target_data(case)
     n = network.n
     observed = {
@@ -162,7 +151,6 @@ def analyze_case(case: Case, reference_graphs: int, calibration_graphs: int) -> 
     offsets = [node * (2 * n - node - 1) // 2 for node in range(n)]
     reference_rng = random.Random(case.reference_seed)
     reference_values: dict[str, list[float]] = {metric: [] for metric in METRIC_ORDER}
-    started = time.perf_counter()
     for _ in range(reference_graphs):
         edges = null_edges(case, network, reference_rng, offsets)
         scores = compute_multiple_scores_igraph(n, edges, METRIC_ORDER)
@@ -179,50 +167,25 @@ def analyze_case(case: Case, reference_graphs: int, calibration_graphs: int) -> 
         metric: upper_tail_p(reference[metric], observed[metric], already_sorted=True)
         for metric in METRIC_ORDER
     }
-    target_score, contributions = fusion_score(observed_p)
-
-    calibration_rng = random.Random(case.calibration_seed)
-    calibration_scores = []
-    for _ in range(calibration_graphs):
-        edges = null_edges(case, network, calibration_rng, offsets)
-        scores = compute_multiple_scores_igraph(n, edges, METRIC_ORDER)
-        null_p = {
-            metric: upper_tail_p(reference[metric], np.asarray(scores[metric], dtype=float), already_sorted=True)
-            for metric in METRIC_ORDER
-        }
-        calibration_scores.append(fusion_score(null_p)[0])
-    calibration = np.sort(np.concatenate(calibration_scores))
-    if len(calibration) != n * calibration_graphs:
-        raise ArithmeticError("wrong number of calibration node scores")
-    ensemble_p = upper_tail_p(calibration, target_score, already_sorted=True)
-    adjusted = np.minimum(1.0, n * ensemble_p)
-    order = sorted(range(n), key=lambda node: (-float(target_score[node]), node))
-    ranks = {node: rank for rank, node in enumerate(order, 1)}
-    seconds = time.perf_counter() - started
     rows = []
     for node in range(n):
         row = {
             "suite": case.suite, "group": case.group, "class": case.graph_class,
             "graph": case.name, "null_model": case.model, "N": n, "M": network.m,
-            "node": labels[node], "node_index": node, "rank": ranks[node],
-            "fusion_score": float(target_score[node]),
-            "fusion_p": float(ensemble_p[node]), "fusion_bonferroni_p": float(adjusted[node]),
-            "fusion_reported": bool(adjusted[node] < case.alpha),
+            "node": labels[node], "node_index": node,
             "true_hub": node in network.hubs if case.suite != "real" else None,
         }
         for metric in METRIC_ORDER:
             row[f"score_{metric}"] = float(observed[metric][node])
             row[f"p_{metric}"] = float(observed_p[metric][node])
-            row[f"contribution_{metric}"] = float(contributions[metric][node])
         rows.append(row)
     return {
         "case": {key: getattr(case, key) for key in (
             "suite", "name", "group", "graph_class", "model", "alpha",
-            "reference_seed", "calibration_seed", "target_sha256",
+            "reference_seed", "target_sha256",
         )},
         "N": n, "M": network.m, "hubs": sorted(network.hubs),
-        "reference_graphs": reference_graphs, "calibration_graphs": calibration_graphs,
-        "seconds": seconds, "nodes": rows,
+        "reference_graphs": reference_graphs, "nodes": rows,
     }
 
 
@@ -230,10 +193,8 @@ def checkpoint_path(root: Path, case: Case) -> Path:
     return root / "checkpoints" / case.model / f"{case.name}.json"
 
 
-def run_case(case: Case, reference_graphs: int, calibration_graphs: int,
-             signature: str, path: Path) -> str:
-    result = analyze_case(case, reference_graphs, calibration_graphs)
-    result["settings_signature"] = signature
+def run_case(case: Case, reference_graphs: int, path: Path) -> str:
+    result = analyze_case(case, reference_graphs)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
@@ -261,13 +222,9 @@ def summarize_case(payload: dict) -> list[dict]:
     hubs = set(payload["hubs"])
     case = payload["case"]
     results = []
-    for method in ("fusion", *METRIC_ORDER):
-        if method == "fusion":
-            ordered = sorted(nodes, key=lambda row: (row["rank"], row["node_index"]))
-            reported = [row for row in nodes if row["fusion_reported"]]
-        else:
-            ordered = sorted(nodes, key=lambda row: (-row[f"score_{method}"], row["node_index"]))
-            reported = [row for row in nodes if n * row[f"p_{method}"] < case["alpha"]]
+    for method in METRIC_ORDER:
+        ordered = sorted(nodes, key=lambda row: (-row[f"score_{method}"], row["node_index"]))
+        reported = [row for row in nodes if n * row[f"p_{method}"] < case["alpha"]]
         ap, precision_at_k = _ranking_quality(ordered, hubs)
         if case["suite"] == "real":
             tp = fp = recall = precision = f1 = ""
@@ -284,7 +241,6 @@ def summarize_case(payload: dict) -> list[dict]:
             "recall": recall, "precision": precision, "f1": f1,
             "average_precision": ap if math.isfinite(ap) else "",
             "precision_at_k": precision_at_k if math.isfinite(precision_at_k) else "",
-            "seconds_per_target": payload["seconds"],
         })
     return results
 
@@ -318,13 +274,47 @@ def aggregate(rows: list[dict]) -> list[dict]:
     return result
 
 
-def summarize_suite(root: Path, cases: list[Case], signature: str) -> None:
+def write_report(root: Path, suite: str, reference_graphs: int, alpha: float,
+                 case_count: int, node_count: int, aggregate_rows: list[dict]) -> None:
+    lines = [
+        f"# Single-centrality empirical p-values: {suite}", "",
+        f"Target/model cases: {case_count}. Target-node rows: {node_count}.",
+        f"Reference null graphs per case: {reference_graphs}.",
+        "Metrics: DC, PR, BC, CC, GPG.",
+        "Individual p = (1 + null-node scores >= target score) / (1 + null-node count).",
+        f"Reported nodes satisfy N × p < {alpha} (Bonferroni).",
+        "Real networks have no hub labels; classification metrics are blank." if suite == "real" else
+        "AP and Precision@K measure ranking quality; recall, precision and F1 use significant reports.",
+        "Configuration-model DC compares against pooled null nodes, not a fixed node conditioned on degree.",
+        "", "## Results by setting", "",
+    ]
+    if suite == "real":
+        lines.extend(["| Model | Metric | Graphs | Mean reports | Graphs with reports |",
+                      "| --- | --- | ---: | ---: | ---: |"])
+        for row in aggregate_rows:
+            lines.append(f"| {row['null_model']} | {row['method']} | {row['graphs']} | "
+                         f"{float(row['mean_reported_nodes']):.3f} | {row['graphs_with_any_report']} |")
+    else:
+        lines.extend(["| Setting | Model | Metric | Graphs | Mean reports | Mean recall | Mean AP |",
+                      "| --- | --- | --- | ---: | ---: | ---: | ---: |"])
+        for row in aggregate_rows:
+            ap = row["mean_average_precision"]
+            ap_text = f"{float(ap):.3f}" if ap != "" else "—"
+            lines.append(f"| {row['group']} | {row['null_model']} | {row['method']} | "
+                         f"{row['graphs']} | {float(row['mean_reported_nodes']):.3f} | "
+                         f"{float(row['mean_recall']):.3f} | {ap_text} |")
+    (root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def summarize_suite(root: Path, cases: list[Case], reference_graphs: int) -> None:
     node_rows = []
     graph_rows = []
     for case in cases:
         path = checkpoint_path(root, case)
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if payload.get("settings_signature") != signature or payload["case"]["target_sha256"] != case.target_sha256:
+        if (payload["case"]["target_sha256"] != case.target_sha256
+                or payload["case"]["reference_seed"] != case.reference_seed
+                or payload["reference_graphs"] != reference_graphs):
             raise ValueError(f"checkpoint differs from experiment: {path}")
         node_rows.extend(payload["nodes"])
         graph_rows.extend(summarize_case(payload))
@@ -332,83 +322,50 @@ def summarize_suite(root: Path, cases: list[Case], signature: str) -> None:
     write_csv(root / "graph_summary.csv", graph_rows)
     aggregate_rows = aggregate(graph_rows)
     write_csv(root / "aggregate_summary.csv", aggregate_rows)
-    if cases[0].suite == "real":
-        write_csv(root / "top_nodes.csv", sorted(
-            (row for row in node_rows if row["rank"] <= 10),
-            key=lambda row: (row["graph"].lower(), row["null_model"], row["rank"]),
-        ))
-    alpha = cases[0].alpha
-    calibration_graphs = payload["calibration_graphs"]
-    lines = [
-        f"# Equal-weight empirical p-value fusion: {cases[0].suite}", "",
-        f"Target/model cases: {len(cases)}. Target-node rows: {len(node_rows)}.",
-        f"Reference A: {payload['reference_graphs']} graphs per case; calibration B: {calibration_graphs} independent graphs per case.",
-        "Metrics: DC, PR, BC, CC, GPG. Individual p = (1 + A-node scores >= score) / (1 + A-node count).",
-        "Fusion score S = -2 sum(log(individual p)); fusion p = (1 + B-node scores >= S) / (1 + B-node count).",
-        f"Reported nodes satisfy N * fusion p < {alpha}; only target nodes are ranked.",
-        "Real-network data have no hub labels; classification metrics are blank." if cases[0].suite == "real" else
-        "AP and Precision@K measure ranking quality; recall, precision and F1 use Bonferroni-significant reports.",
-        "",
-        "## Fusion results by setting", "",
-    ]
-    if cases[0].suite == "strength":
-        lines.insert(8, "Configuration-model DC compares against pooled null nodes; it is not degree significance conditional on a fixed node.")
-    if cases[0].suite == "real":
-        lines.extend(["| Model | Graphs | Mean reports | Graphs with reports |", "| --- | ---: | ---: | ---: |"])
-        for row in aggregate_rows:
-            if row["method"] == "fusion":
-                lines.append(f"| {row['null_model']} | {row['graphs']} | {row['mean_reported_nodes']:.3f} | {row['graphs_with_any_report']} |")
-    else:
-        lines.extend(["| Setting | Model | Graphs | Mean reports | Mean recall | Mean AP |", "| --- | --- | ---: | ---: | ---: | ---: |"])
-        for row in aggregate_rows:
-            if row["method"] == "fusion":
-                ap = row["mean_average_precision"]
-                lines.append(f"| {row['group']} | {row['null_model']} | {row['graphs']} | {row['mean_reported_nodes']:.3f} | {row['mean_recall']:.3f} | {ap:.3f} |" if ap != "" else
-                             f"| {row['group']} | {row['null_model']} | {row['graphs']} | {row['mean_reported_nodes']:.3f} | {row['mean_recall']:.3f} | — |")
-    lines.extend(["", "See aggregate_summary.csv for the five single-metric comparisons and graph_summary.csv for each target."])
-    (root / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_report(root, cases[0].suite, reference_graphs, cases[0].alpha,
+                 len(cases), len(node_rows), aggregate_rows)
 
 
 def run_suite(suite: str, output: Path, reference_graphs: int,
-              calibration_graphs: int, workers: int, limit: int | None) -> None:
+              workers: int, limit: int | None) -> None:
     cases = make_cases(suite, limit)
     root = output / suite
     settings = {
         "version": VERSION, "suite": suite, "metrics": METRIC_ORDER,
-        "reference_graphs": reference_graphs, "calibration_graphs": calibration_graphs,
+        "reference_graphs": reference_graphs,
         "pooling": "all_null_nodes_per_target", "tail": "greater_or_equal",
         "node_correction": "Bonferroni", "cases": [
             (case.name, case.model, case.group, case.alpha, case.target_sha256,
-             case.reference_seed, case.calibration_seed) for case in cases
+             case.reference_seed) for case in cases
         ],
     }
     canonical = json.dumps(settings, ensure_ascii=False, sort_keys=True)
-    signature = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     root.mkdir(parents=True, exist_ok=True)
     settings_path = root / "settings.json"
     if settings_path.exists() and json.loads(settings_path.read_text(encoding="utf-8")) != json.loads(canonical):
-        raise ValueError(f"settings differ from existing fusion run: {root}")
+        raise ValueError(f"settings differ from existing single-metric run: {root}")
     settings_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
     pending = []
     for case in cases:
         path = checkpoint_path(root, case)
         if path.exists():
             payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload.get("settings_signature") != signature or payload["case"]["target_sha256"] != case.target_sha256:
+            if (payload["case"]["target_sha256"] != case.target_sha256
+                    or payload["case"]["reference_seed"] != case.reference_seed
+                    or payload["reference_graphs"] != reference_graphs):
                 raise ValueError(f"checkpoint differs from experiment: {path}")
         else:
             pending.append((case, path))
     print(f"[{suite}] target/model cases={len(cases)}, pending={len(pending)}", flush=True)
     if pending:
         with ProcessPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(run_case, case, reference_graphs,
-                                       calibration_graphs, signature, path)
+            futures = [executor.submit(run_case, case, reference_graphs, path)
                        for case, path in pending]
             for completed, future in enumerate(as_completed(futures), 1):
                 name = future.result()
                 if completed % 5 == 0 or completed == len(pending):
                     print(f"[{suite}] {completed}/{len(pending)}: {name}", flush=True)
-    summarize_suite(root, cases, signature)
+    summarize_suite(root, cases, reference_graphs)
     print(f"[{suite}] results: {root}", flush=True)
 
 
@@ -417,20 +374,19 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("all", "benchmark", "strength", "real"), default="all")
-    parser.add_argument("--output", type=Path, default=Path("experiment_results/equal_weight_p_fusion_a500_b500_v3"))
+    parser.add_argument("--output", type=Path, default=Path("experiment_results/single_metric_a500_v1"))
     parser.add_argument("--reference-graphs", type=int, default=500)
-    parser.add_argument("--calibration-graphs", type=int, default=500)
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     parser.add_argument("--limit", type=int, help="run only the first cases of each selected suite")
     args = parser.parse_args()
-    if args.reference_graphs < 1 or args.calibration_graphs < 1 or args.workers < 1:
+    if args.reference_graphs < 1 or args.workers < 1:
         parser.error("graph counts and workers must be positive")
     if args.limit is not None and args.limit < 1:
         parser.error("limit must be positive")
     suites = ("benchmark", "strength", "real") if args.suite == "all" else (args.suite,)
     for suite in suites:
         run_suite(suite, args.output, args.reference_graphs,
-                  args.calibration_graphs, args.workers, args.limit)
+                  args.workers, args.limit)
 
 
 if __name__ == "__main__":
