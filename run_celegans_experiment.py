@@ -18,14 +18,7 @@ from experiment_support.network_core import Network
 HUBS = {'AVAL','AVAR','AVBL','AVBR','AVDL','AVDR','AVEL','AVER','PVCL','PVCR','DVA'}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--reference-graphs', type=int, default=500)
-    parser.add_argument('--workers', type=int, default=3)
-    parser.add_argument('--output', type=Path, default=Path('experiment_results/celegans_varshney2011_a500_v1'))
-    args = parser.parse_args()
-    if args.reference_graphs < 1 or args.workers < 1:
-        parser.error('counts must be positive')
+def load_connectome():
     source = Path('network/celegans_varshney2011/raw/ConnOrdered_040903.mat')
     original = loadmat(source, simplify_cells=True, spmatrix=False)
     labels = [str(s) for s in original['Neuron_ordered']]
@@ -38,6 +31,19 @@ def main():
     edges = tuple(zip(*[x.tolist() for x in np.where(np.triu(adjacency,1))]))
     assert len(set(labels)) == 279 and len(edges) == 2287 and HUBS <= set(labels)
     network = Network('celegans_varshney2011',279,edges,frozenset(i for i,n in enumerate(labels) if n in HUBS),len(edges),11,None,None)
+    return network, labels
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--reference-graphs', type=int, default=500)
+    parser.add_argument('--workers', type=int, default=3)
+    parser.add_argument('--output', type=Path, default=Path('experiment_results/celegans_varshney2011_a500_v1'))
+    args = parser.parse_args()
+    if args.reference_graphs < 1 or args.workers < 1:
+        parser.error('counts must be positive')
+    network, labels = load_connectome()
+    source = Path('network/celegans_varshney2011/raw/ConnOrdered_040903.mat')
     digest = edge_digest(network)
     settings = dict(version='celegans_single_metric_v1',reference_graphs=args.reference_graphs,
                     alpha=.01,models=MODELS,metrics=METRIC_ORDER,target_sha256=digest,
