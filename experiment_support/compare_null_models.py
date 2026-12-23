@@ -13,15 +13,15 @@ import json
 import os
 import random
 import sys
-import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 
+from experiment_support import LOCAL_PLOTS
 from experiment_support.centrality import METRICS, compute_multiple_scores_igraph
-from experiment_support.compare_metrics import METRIC_LABELS, write_comparison_plot
+from experiment_support.compare_metrics import METRIC_LABELS
 from experiment_support.network_core import Network
 from experiment_support.null_models import NULL_MODELS
 from experiment_support.ratio_sweep import classification_rates, target_graphs
@@ -182,7 +182,9 @@ def summarize_model(
     write_csv(directory / "comparison.csv", summary, SUMMARY_FIELDS)
     write_csv(directory / "replicates.csv", replicate_rows, tuple(replicate_rows[0]))
     write_csv(directory / "node_results.csv", node_rows, tuple(node_rows[0]))
-    write_comparison_plot(directory, summary, METRIC_ORDER)
+    if LOCAL_PLOTS:
+        from plot.figures import write_comparison_plot
+        write_comparison_plot(directory, summary, METRIC_ORDER)
     lines = [
         f"# {model}：中心结构强度实验", "",
         f"每个倍率 {repetitions} 张配对目标图；每张目标图 {null_graphs} 张零模型图；"
@@ -219,40 +221,6 @@ def centrality_as_all_method(row: dict) -> dict:
     }
 
 
-def comparison_plot(root: Path, rows: list[dict], ratios: tuple[float, ...]) -> None:
-    os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "node_position_pvalue_matplotlib"))
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    models = (("gnm", "GNM"), ("configuration", "Configuration"), ("chung_lu", "Chung–Lu"))
-    fig, axes = plt.subplots(3, 3, figsize=(15, 11), sharex=True, sharey=True)
-    measures = (("recall", "Recall"), ("precision", "Precision"), ("f1", "F1 Score"))
-    for i, (model, model_label) in enumerate(models):
-        for j, (key, title) in enumerate(measures):
-            axis = axes[i, j]
-            metrics = METRIC_ORDER
-            for metric in metrics:
-                selected = [row for row in rows if row["model"] == model and row["metric"] == metric]
-                if not selected:
-                    continue
-                by_ratio = {float(row["ratio"]): float(row[key]) for row in selected}
-                label = METRIC_LABELS[metric]
-                axis.plot(ratios, [by_ratio[ratio] for ratio in ratios], marker="o", label=label)
-            axis.set_title(f"{model_label} — {title}")
-            axis.set_ylim(0, 1.04)
-            axis.set_xticks(ratios)
-            axis.tick_params(axis="x", labelbottom=True)
-            axis.set_xlabel("Central strength (hub / ordinary edge probability ratio)")
-            axis.set_ylabel(title)
-            axis.grid(alpha=0.25)
-            axis.legend()
-    fig.tight_layout()
-    fig.savefig(root / "comparison.png", dpi=180)
-    fig.savefig(root / "comparison.svg")
-    plt.close(fig)
-
-
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -268,9 +236,6 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--output", type=Path, default=Path("experiment_results/strength_n100_m350_k6_five_metrics_v1"))
     args = parser.parse_args()
-    matplotlib_dir = Path(tempfile.gettempdir()) / "node_position_pvalue_matplotlib"
-    matplotlib_dir.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("MPLCONFIGDIR", str(matplotlib_dir))
     if args.repetitions < 1 or args.null_graphs < 1 or args.workers < 1:
         parser.error("repetitions, null-graphs, and workers must be positive")
     if not 0 < args.alpha < 1:
@@ -342,7 +307,9 @@ def main() -> None:
     write_csv(args.output / "comparison_all_methods.csv", all_methods, ALL_METHOD_FIELDS)
     gnm_all_methods = [row for row in all_methods if row["model"] == "gnm"]
     write_csv(args.output / "gnm" / "comparison_all_methods.csv", gnm_all_methods, ALL_METHOD_FIELDS)
-    write_comparison_plot(args.output / "gnm", [row for row in combined if row["model"] == "gnm"], METRIC_ORDER)
+    if LOCAL_PLOTS:
+        from plot.figures import write_comparison_plot
+        write_comparison_plot(args.output / "gnm", [row for row in combined if row["model"] == "gnm"], METRIC_ORDER)
     lines = [
         "# Null model and centrality comparison", "",
         f"N={args.n}, M={args.m}, planted hubs={args.hubs}; "
@@ -363,7 +330,9 @@ def main() -> None:
                     f"{float(row['bonf_mean_fp']):.2f} |"
                 )
     (args.output / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    comparison_plot(args.output, all_methods, ratios)
+    if LOCAL_PLOTS:
+        from plot.figures import comparison_plot
+        comparison_plot(args.output, all_methods, ratios)
     print(f"Saved combined comparison to {args.output}; elapsed {time.perf_counter()-started:.1f}s")
 
 

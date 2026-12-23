@@ -3,19 +3,46 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
+import urllib.request
 from pathlib import Path
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.io import loadmat
 
+from experiment_support import LOCAL_PLOTS
 from single_metric_experiment import Case, MODELS, METRIC_ORDER, run_case, edge_digest
 from experiment_support.network_core import Network
 
 HUBS = {'AVAL','AVAR','AVBL','AVBR','AVDL','AVDR','AVEL','AVER','PVCL','PVCR','DVA'}
+
+
+def download_connectome():
+    root = Path('network/celegans_varshney2011')
+    raw = root / 'raw'
+    raw.mkdir(parents=True, exist_ok=True)
+    repository = 'lrvarshney/elegans'
+    request = urllib.request.Request(
+        f'https://api.github.com/repos/{repository}/commits/master',
+        headers={'User-Agent': 'connectome-data-download'})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        revision = json.load(response)['sha']
+    files = []
+    for name in ['ConnOrdered_040903.mat', 'NeuronTypeOrdered_040903.mat',
+                 'A_sendjoint.mat', 'README.md', 'datareader.m']:
+        url = f'https://raw.githubusercontent.com/{repository}/{revision}/{name}'
+        with urllib.request.urlopen(url, timeout=60) as response:
+            content = response.read()
+        (raw/name).write_bytes(content)
+        files.append({'file':name,'url':url,'bytes':len(content),
+                      'sha256':hashlib.sha256(content).hexdigest()})
+        print(name, len(content), flush=True)
+    (root/'source.json').write_text(json.dumps({
+        'repository':repository,'revision':revision,'files':files,
+        'citation':'Varshney et al. (2011), Structural properties of the Caenorhabditis elegans neuronal network, doi:10.1371/journal.pcbi.1001066',
+        'hub_reference':'Towlson et al. (2013), doi:10.1523/JNEUROSCI.3784-12.2013',
+    }, indent=2), encoding='utf-8')
+    print('Saved:',root.resolve())
 
 
 def load_connectome():
@@ -39,7 +66,11 @@ def main():
     parser.add_argument('--reference-graphs', type=int, default=500)
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--output', type=Path, default=Path('experiment_results/celegans_varshney2011_a500_v1'))
+    parser.add_argument('--download-only', action='store_true', help='Download the connectome and exit.')
     args = parser.parse_args()
+    if args.download_only:
+        download_connectome()
+        return
     if args.reference_graphs < 1 or args.workers < 1:
         parser.error('counts must be positive')
     network, labels = load_connectome()
@@ -58,7 +89,10 @@ def main():
     if settings_path.exists() and json.loads(settings_path.read_text()) != json.loads(json.dumps(settings)):
         raise ValueError('Settings differ; choose another output directory')
     settings_path.write_text(json.dumps(settings,indent=2))
-    pd.DataFrame({'source':[labels[u] for u,v in edges],'target':[labels[v] for u,v in edges]}).to_csv(root/'target_edges.csv',index=False)
+    pd.DataFrame(
+        [(labels[u], labels[v]) for u, v in network.edges],
+        columns=['source', 'target'],
+    ).to_csv(root / 'target_edges.csv', index=False)
     cases = [Case('real',network.name,'connectome','literature_annotated',model,.01,
                   f'20261031:{network.name}:{model}:{digest}',digest,network=network) for model in MODELS]
     paths = {c.model:root/'checkpoints'/f'{c.model}.json' for c in cases}
@@ -105,25 +139,14 @@ def main():
     nodes[nodes.literature_rich_club].to_csv(root/'literature_hubs.csv',index=False)
     summary.to_csv(root/'summary.csv',index=False)
     pd.DataFrame(significant,columns=['null_model','metric','node','literature_rich_club','score','raw_p','bonferroni_p']).to_csv(root/'significant_nodes.csv',index=False)
-    fig,axes = plt.subplots(1,3,figsize=(14,5),constrained_layout=True)
-    vmax=-np.log10(nodes[['p_'+m for m in METRIC_ORDER]].min().min())
-    for ax,model in zip(axes,MODELS):
-        selected=nodes[(nodes.null_model==model)&nodes.literature_rich_club].set_index('node').loc[sorted(HUBS)]
-        values=selected[['p_'+m for m in METRIC_ORDER]].to_numpy()
-        im=ax.imshow(-np.log10(values),vmin=0,vmax=vmax,cmap='viridis',aspect='auto')
-        y,x=np.where(values*279<.01)
-        ax.scatter(x,y,marker='*',s=35,color='red')
-        ax.set(title=model,xticks=range(5),xticklabels=['DC','PR','BC','CC','GPG'],yticks=range(11),yticklabels=sorted(HUBS))
-    fig.colorbar(im,ax=axes,label='-log10(raw p)')
-    fig.suptitle('C. elegans: 11 literature rich-club neurons; red star = Bonferroni significant')
-    fig.savefig(root/'literature_hub_pvalues.png',dpi=300,bbox_inches='tight')
-    plt.close(fig)
+    if LOCAL_PLOTS:
+        from plot.figures import write_celegans
+        write_celegans(root, nodes, HUBS, MODELS, METRIC_ORDER)
     report=['# C. elegans single-centrality experiment','',
             '279 neurons, 2287 undirected unweighted edges; chemical + gap junction union, self-loops removed.',
             f'{args.reference_graphs} null graphs/model. Upper-tail smoothed pooled-node p-values; 279*p < 0.01.',
             'The 11 literature rich-club neurons are an external comparison set, not a complete binary ground truth. Other detected nodes are not automatically false positives.',
-            'Configuration DC uses pooled null nodes, not a node-specific degree-conditioned test.',
-            'No ensemble/fusion is included in this run.','',
+            'Configuration DC uses pooled null nodes, not a node-specific degree-conditioned test.','',
             '| Model | Metric | Significant nodes | Literature hubs detected / 11 | Names |',
             '|---|---|---:|---:|---|']
     for r in summary.itertuples():

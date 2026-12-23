@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import sys
-import tempfile
 from pathlib import Path
 
+from experiment_support import LOCAL_PLOTS
 from experiment_support.centrality import METRICS
 from experiment_support.network_core import NULL_MODEL_CHOICES
 from experiment_support.ratio_sweep import DEFAULT_RATIOS, run_sweep
@@ -21,43 +20,6 @@ METRIC_LABELS = {
     "closeness": "Closeness (CC)",
     "gpg": "Geometric potential gain (GPG)",
 }
-
-def write_comparison_plot(output: Path, rows: list[dict[str, float | str]], metrics: tuple[str, ...]) -> bool:
-    try:
-        os.environ.setdefault(
-            "MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "node_position_pvalue_matplotlib")
-        )
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return False
-
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-    plots = (
-        ("bonf_recall", "Recall", (-0.04, 1.04)),
-        ("bonf_precision", "Precision", (-0.04, 1.04)),
-        ("bonf_f1", "F1 score", (-0.04, 1.04)),
-    )
-    for metric in metrics:
-        metric_rows = [row for row in rows if row["metric"] == metric]
-        x_values = [float(row["ratio"]) for row in metric_rows]
-        for axis, (key, label, limits) in zip(axes.flat, plots):
-            axis.plot(x_values, [float(row[key]) for row in metric_rows], marker="o", label=METRIC_LABELS.get(metric, metric))
-            axis.set_ylabel(label)
-            if limits is not None:
-                axis.set_ylim(*limits)
-    for axis in axes.flat:
-        axis.set_xlabel("Hub / ordinary edge probability ratio")
-        axis.grid(alpha=0.25)
-        axis.legend()
-    fig.tight_layout()
-    fig.savefig(output / "comparison.png", dpi=180)
-    fig.savefig(output / "comparison.svg")
-    plt.close(fig)
-    return True
-
 
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
@@ -147,7 +109,10 @@ def main() -> None:
     lines.append("")
     lines.append("各指标目录保留逐次记录和逐节点校正 p 值；共用目标图的边列表位于 degree 目录。")
     (args.output / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    plot_written = write_comparison_plot(args.output, combined, metrics)
+    plot_written = False
+    if LOCAL_PLOTS:
+        from plot.figures import write_comparison_plot
+        plot_written = write_comparison_plot(args.output, combined, metrics)
     print(f"Comparison saved to {args.output}; plot written: {plot_written}")
 
 

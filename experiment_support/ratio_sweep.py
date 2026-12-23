@@ -10,15 +10,14 @@ from __future__ import annotations
 import argparse
 import csv
 import math
-import os
 import random
 import sys
-import tempfile
 from bisect import bisect_left
 from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
 
+from experiment_support import LOCAL_PLOTS
 from experiment_support.centrality import METRICS
 from experiment_support.network_core import (
     NULL_MODEL_CHOICES, Network, build_null_distribution, possible_edges, score_network,
@@ -145,44 +144,6 @@ def classification_rates(tp: int, fp: int, fn: int) -> tuple[float, float, float
     precision = tp / (tp + fp) if tp + fp else 0.0
     f1 = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0
     return recall, precision, f1
-
-
-def write_plot(output: Path, summary: list[dict[str, float]]) -> bool:
-    try:
-        os.environ.setdefault(
-            "MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "node_position_pvalue_matplotlib")
-        )
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return False
-
-    ratios = [row["ratio"] for row in summary]
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
-    for ax in axes:
-        ax.set_xticks(ratios)
-        ax.grid(alpha=0.25)
-        ax.set_xlabel("Hub / ordinary edge probability ratio")
-
-    axes[0].plot(ratios, [row["bonf_recall"] for row in summary], "o-")
-    axes[0].set_ylabel("Planted-hub recall")
-    axes[0].set_ylim(-0.04, 1.04)
-
-    axes[1].plot(ratios, [row["bonf_precision"] for row in summary], "o-")
-    axes[1].set_ylabel("Precision")
-    axes[1].set_ylim(-0.04, 1.04)
-
-    axes[2].plot(ratios, [row["bonf_f1"] for row in summary], "o-")
-    axes[2].set_ylabel("F1 score")
-    axes[2].set_ylim(-0.04, 1.04)
-
-    fig.tight_layout()
-    fig.savefig(output / "ratio_sweep.png", dpi=180)
-    fig.savefig(output / "ratio_sweep.svg")
-    plt.close(fig)
-    return True
 
 
 def run_sweep(
@@ -336,7 +297,10 @@ def run_sweep(
         ]
     )
     (output / "summary.md").write_text("\n".join(lines), encoding="utf-8")
-    plot_written = write_plot(output, summary)
+    plot_written = False
+    if LOCAL_PLOTS:
+        from plot.figures import write_plot
+        plot_written = write_plot(output, summary)
     if not quiet:
         print("\n".join(lines))
         print(f"Results saved to {output}; plot written: {plot_written}")

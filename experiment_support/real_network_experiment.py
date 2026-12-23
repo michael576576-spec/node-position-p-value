@@ -14,7 +14,6 @@ import json
 import os
 import random
 import sys
-import tempfile
 import time
 from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -194,9 +193,6 @@ def summarize(output: Path, names: list[str], metrics: tuple[str, ...],
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    os.environ.setdefault(
-        "MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "node_position_pvalue_matplotlib")
-    )
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network-dir", type=Path, default=Path("network"))
     parser.add_argument("--names", nargs="+", help="File stems to run; default: all .txt files")
